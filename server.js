@@ -1,63 +1,107 @@
-const express = require('express');
-const http = require('http');
-const path = require('path');
-const { Server } = require('socket.io');
+// Vibe Chat server
+// Setup: npm install express socket.io
+// Run:   node server.js
+const path = require("path");
+const http = require("http");
+const express = require("express");
+const { Server } = require("socket.io");
+
+const PORT = process.env.PORT || 3000;
+const MAX_NAME = 24;
+const MAX_ROOM = 32;
+const MAX_TEXT = 1000;
+const HISTORY_LIMIT = 50;
+const RATE_LIMIT = 5; // messages...
+const RATE_WINDOW_MS = 3000; // ...per this window
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { maxHttpBufferSize: 10_000 });
-app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+const io = new Server(server, { maxHttpBufferSize: 1e4 });
 
-const ROOMS = ['chill', 'music', 'gaming', 'study'];
-const EMOJIS = ['🔥', '😂', '💜', '💀'];
-const history = Object.fromEntries(ROOMS.map(r => [r, []])); // resets on restart
-let nextId = 1;
+// Put your frontend (index.html etc.) in ./public
+app.use(express.static(path.join(__dirname, "public")));
+app.get("/health", (req, res) => res.json({ ok: true }));
 
-const clean = (v, max) => String(v ?? '').trim().slice(0, max);
-const online = room => io.sockets.adapter.rooms.get(room)?.size || 0;
-const sendCount = room => io.to(room).emit('online', online(room));
+// In memory only: cleared on restart
+const history = new Map(); // room -> messages[]
 
-io.on('connection', socket => {
-  let last = 0;
+const clean = (value, max) =>
+  typeof value === "string" ? value.trim().slice(0, max) : "";
 
-  socket.on('join', data => {
-    const room = ROOMS.includes(data?.room) ? data.room : 'chill';
-    const old = socket.data.room;
-    if (old) { socket.leave(old); sendCount(old); }
-    socket.data = { room, name: clean(data?.name, 20) || 'anon', avatar: clean(data?.avatar, 4) || '👾' };
+const usersIn = (room) =>
+  [...(io.sockets.adapter.rooms.get(room) || [])]
+    .map((id) => io.sockets.sockets.get(id)?.data.name)
+    .filter(Boolean);
+
+function leaveRoom(socket) {
+  const { room, name } = socket.data;
+  if (!room) return;
+
+  socket.leave(room);
+  socket.data.room = null;
+  socket.to(room).emit("system", `${name} left`);
+  io.to(room).emit("users", usersIn(room));
+
+  // Drop history for empty rooms so memory doesn't grow forever
+  if (!io.sockets.adapter.rooms.has(room)) history.delete(room);
+}
+
+io.on("connection", (socket) => {
+  let sentTimes = [];
+
+  socket.on("join", (payload, ack) => {
+    const reply = typeof ack === "function" ? ack : () => {};
+    const name = clean(payload?.name, MAX_NAME);
+    const room = clean(payload?.room, MAX_ROOM) || "lobby";
+    if (!name) return reply({ ok: false, error: "Name is required" });
+
+    leaveRoom(socket);
+
+    const taken = usersIn(room).some(
+      (n) => n.toLowerCase() === name.toLowerCase()
+    );
+    if (taken) return reply({ ok: false, error: "Name already taken" });
+
+    socket.data.name = name;
+    socket.data.room = room;
     socket.join(room);
-    socket.emit('history', history[room]);
-    sendCount(room);
+
+    reply({ ok: true, room, history: history.get(room) || [] });
+    socket.to(room).emit("system", `${name} joined`);
+    io.to(room).emit("users", usersIn(room));
   });
 
-  socket.on('message', value => {
-    const { room, name, avatar } = socket.data;
-    const text = clean(value, 500);
-    if (!room || !text || Date.now() - last < 500) return; // simple anti-spam
-    last = Date.now();
-    const msg = { id: nextId++, from: socket.id, name, avatar, text, time: last, reactions: {} };
-    history[room].push(msg);
-    if (history[room].length > 100) history[room].shift();
-    io.to(room).emit('message', msg);
-  });
-
-  socket.on('react', data => {
-    const { room } = socket.data;
-    const msg = history[room]?.find(m => m.id === data?.id);
-    if (!msg || !EMOJIS.includes(data.emoji)) return;
-    const users = new Set(msg.reactions[data.emoji]);
-    users.has(socket.id) ? users.delete(socket.id) : users.add(socket.id);
-    msg.reactions[data.emoji] = [...users];
-    io.to(room).emit('reactions', { id: msg.id, reactions: msg.reactions });
-  });
-
-  socket.on('typing', () => {
+  socket.on("message", (text, ack) => {
+    const reply = typeof ack === "function" ? ack : () => {};
     const { room, name } = socket.data;
-    if (room) socket.to(room).emit('typing', name);
+    const body = clean(text, MAX_TEXT);
+    if (!room || !body) return reply({ ok: false, error: "Can't send" });
+
+    const now = Date.now();
+    sentTimes = sentTimes.filter((t) => now - t < RATE_WINDOW_MS);
+    if (sentTimes.length >= RATE_LIMIT)
+      return reply({ ok: false, error: "Slow down a bit" });
+    sentTimes.push(now);
+
+    const msg = { name, text: body, time: now };
+    const log = history.get(room) || [];
+    log.push(msg);
+    if (log.length > HISTORY_LIMIT) log.shift();
+    history.set(room, log);
+
+    io.to(room).emit("message", msg);
+    reply({ ok: true });
   });
 
-  socket.on('disconnect', () => socket.data.room && sendCount(socket.data.room));
+  socket.on("typing", (isTyping) => {
+    const { room, name } = socket.data;
+    if (room) socket.to(room).emit("typing", { name, isTyping: !!isTyping });
+  });
+
+  socket.on("leave", () => leaveRoom(socket));
+  socket.on("disconnecting", () => leaveRoom(socket));
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`Vibe Chat running on http://localhost:${PORT}`));
+server.listen(PORT, () => {
+  console.log(`Vibe Chat running on http://localhost:${PORT}`);
+});
